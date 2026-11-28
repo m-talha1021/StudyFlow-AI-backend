@@ -72,7 +72,9 @@ if not GEMINI_API_KEY:
 # rate-limited or slow Gemini call could block for a minute or more
 # before the chain ever reached Groq -- and a 10-MCQ + 5-short quiz is
 # a long output, so slow first-provider calls were the whole wait.
-# Bound it: fail fast to Groq (18s timeout) instead of waiting.
+# Bound it: fail fast to the next provider in the chain instead of waiting.
+# (Groq now runs first with its own 18s timeout, so a slow Gemini call
+#  no longer blocks the fast path; it only costs time when Groq already failed.)
 # Env-overridable: GEMINI_TIMEOUT_MS (default 45000), GEMINI_RETRY_ATTEMPTS
 # (default 2 = initial attempt + 1 retry). 45s still leaves room for a
 # legitimately slow long generation and for audio transcription of a
@@ -1042,7 +1044,7 @@ def generate_ai_response(
     system_instruction=None,
     temperature=0.2
 ):
-    """Generate text with ordered fallbacks: Gemini, Groq, OpenRouter free.
+    """Generate text with ordered fallbacks: Groq, Gemini, OpenRouter free.
 
     OpenAI is an optional paid fallback and is disabled unless
     ENABLE_OPENAI_FALLBACK=true is explicitly set.
@@ -1053,28 +1055,7 @@ def generate_ai_response(
     if len(prompt) > max_prompt_chars:
         prompt = prompt[:max_prompt_chars] + "\n\n[Context shortened to fit the configured request limit.]"
 
-    # 1. Gemini
-    for model_name in GEMINI_MODELS[:1]:
-        try:
-            print(f"[AI] Trying Gemini model: {model_name}")
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    temperature=temperature,
-                ),
-            )
-            candidate = (getattr(response, "text", "") or "").strip()
-            if candidate:
-                print(f"[AI] Gemini succeeded: {model_name}")
-                return {"text": candidate, "provider": "Gemini", "model": model_name}
-            last_error = RuntimeError(f"Gemini model {model_name} returned an empty response")
-        except Exception as error:
-            last_error = error
-            print(f"[AI] Gemini failed: {model_name}: {error}")
-
-    # 2. Groq chat models
+    # 1. Groq chat models
     if groq_client is not None:
         for model_name in GROQ_MODELS:
             try:
@@ -1098,6 +1079,27 @@ def generate_ai_response(
                 print(f"[AI] Groq failed: {model_name}: {error}")
     else:
         print("[AI] GROQ_API_KEY is not configured; skipping Groq.")
+
+    # 2. Gemini
+    for model_name in GEMINI_MODELS[:1]:
+        try:
+            print(f"[AI] Trying Gemini model: {model_name}")
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=temperature,
+                ),
+            )
+            candidate = (getattr(response, "text", "") or "").strip()
+            if candidate:
+                print(f"[AI] Gemini succeeded: {model_name}")
+                return {"text": candidate, "provider": "Gemini", "model": model_name}
+            last_error = RuntimeError(f"Gemini model {model_name} returned an empty response")
+        except Exception as error:
+            last_error = error
+            print(f"[AI] Gemini failed: {model_name}: {error}")
 
     # 3. OpenRouter free-only router. openrouter/free selects a free model;
     # never silently fall back to paid models.
@@ -2974,7 +2976,7 @@ def generate_mindmap():
     """
     Generate a concept tree (mind map) from the current study material.
     Returns a strict JSON tree the frontend renders as an interactive map.
-    Uses the same Gemini -> Groq -> OpenRouter fallback chain as the rest
+    Uses the same Groq -> Gemini -> OpenRouter fallback chain as the rest
     of the application, and counts as one AI generation call.
     """
 

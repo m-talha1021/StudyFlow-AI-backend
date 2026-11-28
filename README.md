@@ -23,7 +23,7 @@ Live: **https://study-flow-ai-backend.vercel.app**
   `POST /api/billing/webhook`) — Stripe Checkout + webhook. Inert while
   the product is free-only (see below).
 
-AI provider chain: Gemini → Groq → OpenRouter (free models) → OpenAI
+AI provider chain: Groq → Gemini → OpenRouter (free models) → OpenAI
 (only if `ENABLE_OPENAI_FALLBACK=true`).
 
 ## Authentication
