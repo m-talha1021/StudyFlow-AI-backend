@@ -143,9 +143,17 @@ if OPENAI_API_KEY and ENABLE_OPENAI_FALLBACK:
 # Keep the default fallback chain short and use generally available text/vision
 # models. Long chains of unavailable model IDs made every request wait through
 # repeated failures before returning a result.
+# Order is fastest-first: gemini-3.5-flash-lite is far quicker than 3.8-flash
+# (higher throughput, lower time-to-first-token) and is entirely sufficient for
+# summaries, short explanations, document parsing and transcription, so it is
+# tried first everywhere Gemini runs. gemini-3.8-flash stays second as the
+# quality backup — it is measurably stronger on multi-step reasoning (e.g.
+# quizzes/tests), so generation and image OCR try it if Lite fails or returns
+# nothing. Groq is still first for generation and Whisper first for
+# transcription, so Gemini only runs on the fallback paths.
 _DEFAULT_GEMINI_MODELS = [
-    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-3.6-flash",
 ]
 GEMINI_MODELS = list(dict.fromkeys(
@@ -1080,8 +1088,12 @@ def generate_ai_response(
     else:
         print("[AI] GROQ_API_KEY is not configured; skipping Groq.")
 
-    # 2. Gemini
-    for model_name in GEMINI_MODELS[:1]:
+    # 2. Gemini — Lite first (fast), 3.8-flash second (quality backup for
+    # reasoning-heavy generation). Only two models: a hard-failing Lite
+    # (400/404) or an empty response reaches the backup immediately, and the
+    # client's own 2-attempt retry already absorbs transient 429s within Lite,
+    # so the backup only costs extra time in the rare double-timeout case.
+    for model_name in GEMINI_MODELS[:2]:
         try:
             print(f"[AI] Trying Gemini model: {model_name}")
             response = client.models.generate_content(
