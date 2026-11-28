@@ -1642,6 +1642,11 @@ def transcribe_with_gemini(file_bytes, mime_type, language_hint=None, filename="
                 print("[Transcription] Could not remove temporary upload:", cleanup_error)
 
 
+def groq_transcription_max_bytes():
+    """Groq's per-file upload cap for transcription (25 MB on the free tier)."""
+    return int(os.getenv("GROQ_TRANSCRIPTION_MAX_BYTES", str(25 * 1024 * 1024)))
+
+
 def transcribe_with_groq(file_bytes, filename, mime_type, language_hint=None):
     """Transcribe multilingual audio using Groq Whisper models."""
     if groq_client is None:
@@ -1649,11 +1654,11 @@ def transcribe_with_groq(file_bytes, filename, mime_type, language_hint=None):
 
     # Groq documents a 25 MB maximum upload for its free tier. Skip rather than
     # wasting time retrying a file that cannot fit; Gemini may accept up to 100 MB.
-    groq_max_bytes = int(os.getenv("GROQ_TRANSCRIPTION_MAX_BYTES", str(25 * 1024 * 1024)))
+    groq_max_bytes = groq_transcription_max_bytes()
     if len(file_bytes) > groq_max_bytes:
         raise ValueError(
             "This file exceeds the configured Groq transcription upload limit "
-            f"({groq_max_bytes // (1024 * 1024)} MB). Gemini was tried first; "
+            f"({groq_max_bytes // (1024 * 1024)} MB). Gemini accepts up to 100 MB; "
             "use a smaller file or configure a larger eligible Groq limit."
         )
 
@@ -1766,22 +1771,28 @@ def transcribe_lecture():
             audio_language = ""
             hint = None
 
-        # Gemini is tried first. Groq Whisper is the multilingual transcription
-        # fallback. OpenAI transcription is optional and disabled by default.
-        try:
-            transcript_text = transcribe_with_gemini(file_bytes, mime_type, hint, filename)
-            if transcript_text:
-                provider = "Gemini"
-        except Exception as error:
-            errors.append(f"Gemini: {error}")
-
-        if not transcript_text and groq_client is not None:
+        # Groq Whisper is tried first: it is the most accurate free
+        # transcription option and the fastest. Gemini is the fallback
+        # (it also handles files over Groq's upload limit). OpenAI
+        # transcription is optional and disabled by default.
+        # Whisper auto-detects the spoken language, so no Gemini call is
+        # needed before the Groq attempt: `hint` is only the caller's
+        # explicit language choice, or None in auto mode.
+        if not transcript_text and groq_client is not None and len(file_bytes) <= groq_transcription_max_bytes():
             try:
                 transcript_text = transcribe_with_groq(file_bytes, filename, mime_type, hint)
                 if transcript_text:
                     provider = "Groq"
             except Exception as error:
                 errors.append(f"Groq: {error}")
+
+        if not transcript_text:
+            try:
+                transcript_text = transcribe_with_gemini(file_bytes, mime_type, hint, filename)
+                if transcript_text:
+                    provider = "Gemini"
+            except Exception as error:
+                errors.append(f"Gemini: {error}")
 
         if not transcript_text and openai_client is not None:
             try:

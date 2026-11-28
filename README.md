@@ -10,7 +10,7 @@ Live: **https://study-flow-ai-backend.vercel.app**
 ## What it does
 
 - **Transcription** (`POST /api/transcribe`) — audio/video upload (max
-  100 MB), transcribed with Gemini first, then Groq Whisper, then OpenAI
+  100 MB), transcribed with Groq Whisper first, then Gemini, then OpenAI
   (paid fallback, off by default). Transcripts are cleaned and can be
   rewritten into the language's native script.
 - **Study generation** — `POST /api/material` (extract text from
