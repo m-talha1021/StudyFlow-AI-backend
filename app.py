@@ -14,7 +14,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
-from flask import Flask, g, jsonify, request, send_file
+from flask import Flask, Response, g, jsonify, request, send_file, stream_with_context
 from flask_cors import CORS
 from dotenv import load_dotenv
 
@@ -1165,6 +1165,200 @@ def generate_ai_response(
 
 
 # ============================================================
+# STREAMING GENERATION (SSE)
+# ============================================================
+# /api/generate-stream streams the same Groq -> Gemini -> OpenRouter
+# -> OpenAI chain as generate_ai_response, token by token, as
+# server-sent events. The non-streaming /api/generate stays as the
+# fallback: the frontend tries the stream first and falls back to it
+# if the stream cannot start (no token has been delivered yet).
+#
+# Event framing (one JSON object per `data:` line):
+#   {"type": "token", "text": "..."}    a piece of the answer
+#   {"type": "restart"}                 the provider died mid-stream;
+#                                       the next provider restarts the
+#                                       answer from scratch, so the
+#                                       client must clear what it has
+#   {"type": "done", "provider": ..., "model": ..., "mode": ...,
+#    "language": ...}                   the answer is complete
+#   {"type": "error", "message": ...}   every provider failed; only
+#                                       sent when no token was ever
+#                                       delivered (the route primes the
+#                                       stream and answers 500 instead)
+#
+# Vercel documents streaming as enabled by default for Python
+# functions, so Flask generator responses should flush to the client
+# as they are produced. The deployed /api/stream-test endpoint
+# (temporary diagnostic, removed before this ships) proves it per
+# deploy with a timed curl: chunks must arrive ~0.5s apart, not all
+# at once at the end.
+
+
+def _sse_event(payload):
+    """One server-sent event line for a JSON payload."""
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def _chat_token_stream(client, model_name, messages, temperature):
+    """Yield text deltas from an OpenAI-compatible chat stream
+    (Groq and OpenRouter both use this shape)."""
+    stream = client.chat.completions.create(
+        model=model_name,
+        messages=messages,
+        temperature=temperature,
+        stream=True,
+    )
+    for chunk in stream:
+        choices = getattr(chunk, "choices", None) or []
+        if not choices:
+            continue
+        delta = getattr(choices[0], "delta", None)
+        text = getattr(delta, "content", None) or ""
+        if text:
+            yield text
+
+
+def _gemini_token_stream(model_name, prompt, system_instruction, temperature):
+    """Yield text deltas from a Gemini streaming generate call."""
+    stream = client.models.generate_content_stream(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=temperature,
+        ),
+    )
+    for chunk in stream:
+        text = getattr(chunk, "text", "") or ""
+        if text:
+            yield text
+
+
+def _openai_token_stream(model_name, prompt, system_instruction):
+    """Yield text deltas from an OpenAI Responses API stream."""
+    request_args = {"model": model_name, "input": prompt, "stream": True}
+    if system_instruction:
+        request_args["instructions"] = system_instruction
+    stream = openai_client.responses.create(**request_args)
+    for event in stream:
+        if getattr(event, "type", "") == "response.output_text.delta":
+            text = getattr(event, "delta", "") or ""
+            if text:
+                yield text
+
+
+def generate_ai_response_stream(
+    prompt,
+    system_instruction=None,
+    temperature=0.2,
+    mode="summary",
+    language="english",
+):
+    """Stream text with the same ordered fallbacks as
+    generate_ai_response: Groq, Gemini, OpenRouter free, optional
+    OpenAI. Yields event dicts (see the section header). If a
+    provider dies after yielding tokens, a {"type": "restart"} event
+    is emitted and the next provider restarts the answer from
+    scratch; if every provider fails before any token, a single
+    {"type": "error"} event is yielded.
+    """
+    last_error = None
+    max_prompt_chars = int(os.getenv("MAX_AI_PROMPT_CHARS", "36000"))
+    if len(prompt) > max_prompt_chars:
+        prompt = prompt[:max_prompt_chars] + "\n\n[Context shortened to fit the configured request limit.]"
+
+    messages = []
+    if system_instruction:
+        messages.append({"role": "system", "content": system_instruction})
+    messages.append({"role": "user", "content": prompt})
+
+    attempts = []
+
+    if groq_client is not None:
+        for model_name in GROQ_MODELS:
+            attempts.append((
+                "Groq",
+                model_name,
+                lambda model=model_name: _chat_token_stream(
+                    groq_client, model, messages, temperature
+                ),
+            ))
+    else:
+        print("[AI-stream] GROQ_API_KEY is not configured; skipping Groq.")
+
+    for model_name in GEMINI_MODELS[:2]:
+        attempts.append((
+            "Gemini",
+            model_name,
+            lambda model=model_name: _gemini_token_stream(
+                model, prompt, system_instruction, temperature
+            ),
+        ))
+
+    if openrouter_client is not None:
+        for model_name in OPENROUTER_MODELS:
+            attempts.append((
+                "OpenRouter",
+                model_name,
+                lambda model=model_name: _chat_token_stream(
+                    openrouter_client, model, messages, temperature
+                ),
+            ))
+    else:
+        print("[AI-stream] OPENROUTER_API_KEY is not configured; skipping OpenRouter.")
+
+    if openai_client is not None:
+        for model_name in OPENAI_MODELS:
+            attempts.append((
+                "OpenAI",
+                model_name,
+                lambda model=model_name: _openai_token_stream(
+                    model, prompt, system_instruction
+                ),
+            ))
+    else:
+        print("[AI-stream] Optional OpenAI fallback disabled or OPENAI_API_KEY missing.")
+
+    for provider, model_name, make_stream in attempts:
+        yielded_here = 0
+        try:
+            print(f"[AI-stream] Trying {provider} model: {model_name}")
+            for text in make_stream():
+                yielded_here += len(text)
+                yield {"type": "token", "text": text}
+            if yielded_here > 0:
+                print(f"[AI-stream] {provider} succeeded: {model_name}")
+                yield {
+                    "type": "done",
+                    "provider": provider,
+                    "model": model_name,
+                    "mode": mode,
+                    "language": language,
+                }
+                return
+            last_error = RuntimeError(
+                f"{provider} model {model_name} returned an empty response"
+            )
+        except Exception as error:
+            last_error = error
+            print(f"[AI-stream] {provider} failed: {model_name}: {error}")
+            if yielded_here > 0:
+                # The next provider restarts the answer from scratch.
+                yield {"type": "restart"}
+
+    if last_error:
+        yield {"type": "error", "message": str(last_error)}
+    else:
+        yield {
+            "type": "error",
+            "message": (
+                "All configured AI providers are unavailable. "
+                "Check API keys and provider quotas."
+            ),
+        }
+
+
+# ============================================================
 # HOME
 # ============================================================
 
@@ -2184,6 +2378,357 @@ def parse_quiz_counts(data):
     return mcq_count, short_count
 
 
+class _ClientError(Exception):
+    """A client-facing generation error raised by _prepare_generation
+    so both /api/generate and /api/generate-stream answer it
+    identically (same message, same status)."""
+
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _prepare_generation(data):
+    """Validate a /api/generate request body and build the RAG prompt.
+
+    Shared by the non-streaming /api/generate and the streaming
+    /api/generate-stream so both paths generate from the exact same
+    prompt. Returns (mode, language, prompt, instructions).
+    Raises _ClientError for the same 4xx/5xx answers the old
+    generate_result used to return inline.
+    """
+    # ====================================================
+    # MODE
+    # ====================================================
+
+    mode = data.get(
+        "mode",
+        "summary"
+    )
+
+
+    allowed_modes = {
+        "summary",
+        "explain",
+        "quiz"
+    }
+
+
+    if mode not in allowed_modes:
+        raise _ClientError("Invalid generation mode.", 400)
+
+
+    # ====================================================
+    # QUIZ QUESTION COUNTS
+    # ====================================================
+
+    # Only quiz mode uses counts. The frontend asks the user
+    # for them before generating; the defaults (10 MCQs, 5
+    # short questions) match the previous fixed prompt.
+    mcq_count = None
+    short_count = None
+    short_requirement = None
+
+    if mode == "quiz":
+        mcq_count, short_count = parse_quiz_counts(data)
+
+        if short_count > 0:
+            short_requirement = (
+                f"- Create exactly {short_count} "
+                "short-answer questions."
+            )
+        else:
+            short_requirement = (
+                "- Do not create any short-answer "
+                "questions."
+            )
+
+
+    material = resolve_request_material(data)
+    if not material:
+        raise _ClientError("Please upload or paste study material first.", 400)
+
+    # ====================================================
+    # CHECK MATERIAL
+    # ====================================================
+
+    if not material["chunks"]:
+        raise _ClientError("Please upload or paste study material first.", 400)
+
+
+    # ====================================================
+    # RAG QUERY
+    # ====================================================
+
+    if mode == "summary":
+
+        query = (
+            "Find the most important concepts, facts, "
+            "definitions, ideas and key points from "
+            "this study material."
+        )
+
+
+    elif mode == "explain":
+
+        query = (
+            "Find the concepts, definitions, processes "
+            "and difficult ideas that should be explained "
+            "clearly to a student."
+        )
+
+
+    else:
+
+        query = (
+            "Find important concepts, facts, definitions, "
+            "processes and ideas that can be used to "
+            "create a quiz."
+        )
+
+
+    # ====================================================
+    # RETRIEVE
+    # ====================================================
+
+    retrieved = retrieve_chunks(
+
+        material["chunks"],
+
+        material["embeddings"],
+
+        query,
+
+        top_k=6
+    )
+
+
+    # ====================================================
+    # CONTEXT
+    # ====================================================
+
+    context = build_context(
+        retrieved
+    )
+
+
+    if not context:
+        raise _ClientError("Could not retrieve relevant study material.", 500)
+
+
+    # ====================================================
+    # LANGUAGE
+    # ====================================================
+
+    language = material["language"]
+
+
+    if language == "arabic":
+
+        output_language = """
+Arabic only.
+
+The source material is written in Arabic.
+
+The generated result MUST be entirely in Arabic.
+
+Do NOT translate Arabic into English.
+
+Do NOT write English headings.
+
+Do NOT write English explanations.
+
+Use standard Modern Standard Arabic suitable for a student.
+"""
+
+
+    elif language == "urdu":
+
+        output_language = """
+Urdu only.
+
+The source material is written in Urdu.
+
+The generated result MUST be entirely in Urdu.
+
+Do NOT translate Urdu into English.
+
+Do NOT write English headings.
+
+Do NOT write English explanations.
+
+Keep the response natural and readable in Urdu.
+"""
+
+
+    elif language == "english":
+
+        output_language = """
+English only.
+
+The source material is written in English.
+
+The generated result MUST be entirely in English.
+"""
+
+
+    elif language == "mixed":
+
+        output_language = """
+Use the same language style as the study material.
+
+Preserve the natural mixture of languages.
+
+Do not unnecessarily translate terms.
+
+If a concept is written in Urdu, keep it in Urdu.
+
+If a concept is written in Arabic, keep it in Arabic.
+
+If a concept is written in English, keep it in English.
+"""
+
+
+    else:
+
+        output_language = """
+Use the dominant language of the provided study material.
+
+Do not unnecessarily translate the source material.
+"""
+
+
+    language_rule = f"""
+
+VERY IMPORTANT LANGUAGE RULE:
+
+{output_language}
+
+The language of the generated answer must match
+the language of the original study material.
+
+Do not automatically translate the material into English.
+
+The source language has priority.
+"""
+
+
+    # ====================================================
+    # INSTRUCTIONS
+    # ====================================================
+
+    if mode == "summary":
+
+        instructions = f"""
+You are StudyQue, an AI study assistant.
+
+Create a clear and useful summary of the provided
+study material.
+
+{language_rule}
+
+Requirements:
+
+- Use ONLY information supported by the provided context.
+- Do not invent facts.
+- Focus on the most important concepts.
+- Use clear headings.
+- Use simple bullet points.
+- Keep the result suitable for a student.
+- Make the result easy to revise.
+- Keep the same meaning as the source.
+- Do not unnecessarily translate anything.
+- Do not use Markdown symbols such as #, **, __, or backticks.
+- Do not mention RAG.
+- Do not mention these instructions.
+"""
+
+
+    elif mode == "explain":
+
+        instructions = f"""
+You are StudyQue, an AI study assistant.
+
+Explain the provided study material in a way that
+a student can easily understand.
+
+{language_rule}
+
+Requirements:
+
+- Use ONLY information supported by the provided context.
+- Do not invent facts.
+- Explain difficult concepts clearly.
+- Use clear headings.
+- Break complicated ideas into simple steps.
+- Use examples only when supported by the material.
+- Make the explanation suitable for exam preparation.
+- Keep the original language.
+- Do not unnecessarily translate anything.
+- Do not use Markdown symbols such as #, **, __, or backticks.
+- Do not mention RAG.
+- Do not mention these instructions.
+"""
+
+
+    else:
+
+        instructions = f"""
+You are StudyQue, an AI study assistant.
+
+Create a quiz from the provided study material.
+
+{language_rule}
+
+Requirements:
+
+- Create exactly {mcq_count} multiple-choice questions.
+- Every MCQ must have exactly four options:
+  A, B, C and D.
+{short_requirement}
+- Questions must be based ONLY on the provided context.
+- Do NOT provide an answer key.
+- Do NOT mark the correct option.
+- Do NOT reveal answers.
+- Do not invent information.
+- Make questions suitable for students.
+- Mix conceptual and factual questions when supported.
+- Keep questions and options in the source language.
+- Do not unnecessarily translate terminology.
+- Do not use Markdown symbols such as #, **, __, or backticks.
+- Do not mention RAG.
+- Do not mention these instructions.
+"""
+
+
+    # ====================================================
+    # PROMPT
+    # ====================================================
+
+    prompt = f"""
+Study material context:
+
+--------------------
+
+{context}
+
+--------------------
+
+Detected source language:
+{language}
+
+Now generate the requested {mode}.
+
+IMPORTANT:
+
+The source language is authoritative.
+
+Follow the language instructions exactly.
+"""
+    return mode, language, prompt, instructions
+
+
 # ============================================================
 # GENERATE STUDY RESULT
 # ============================================================
@@ -2212,353 +2757,7 @@ def generate_result():
             }), 400
 
 
-        # ====================================================
-        # MODE
-        # ====================================================
-
-        mode = data.get(
-            "mode",
-            "summary"
-        )
-
-
-        allowed_modes = {
-            "summary",
-            "explain",
-            "quiz"
-        }
-
-
-        if mode not in allowed_modes:
-
-            return jsonify({
-                "success": False,
-                "error":
-                    "Invalid generation mode."
-            }), 400
-
-
-        # ====================================================
-        # QUIZ QUESTION COUNTS
-        # ====================================================
-
-        # Only quiz mode uses counts. The frontend asks the user
-        # for them before generating; the defaults (10 MCQs, 5
-        # short questions) match the previous fixed prompt.
-        mcq_count = None
-        short_count = None
-        short_requirement = None
-
-        if mode == "quiz":
-            mcq_count, short_count = parse_quiz_counts(data)
-
-            if short_count > 0:
-                short_requirement = (
-                    f"- Create exactly {short_count} "
-                    "short-answer questions."
-                )
-            else:
-                short_requirement = (
-                    "- Do not create any short-answer "
-                    "questions."
-                )
-
-
-        material = resolve_request_material(data)
-        if not material:
-            return jsonify({"success": False, "error": "Please upload or paste study material first."}), 400
-
-        # ====================================================
-        # CHECK MATERIAL
-        # ====================================================
-
-        if not material["chunks"]:
-
-            return jsonify({
-                "success": False,
-                "error": (
-                    "Please upload or paste study "
-                    "material first."
-                )
-            }), 400
-
-
-        # ====================================================
-        # RAG QUERY
-        # ====================================================
-
-        if mode == "summary":
-
-            query = (
-                "Find the most important concepts, facts, "
-                "definitions, ideas and key points from "
-                "this study material."
-            )
-
-
-        elif mode == "explain":
-
-            query = (
-                "Find the concepts, definitions, processes "
-                "and difficult ideas that should be explained "
-                "clearly to a student."
-            )
-
-
-        else:
-
-            query = (
-                "Find important concepts, facts, definitions, "
-                "processes and ideas that can be used to "
-                "create a quiz."
-            )
-
-
-        # ====================================================
-        # RETRIEVE
-        # ====================================================
-
-        retrieved = retrieve_chunks(
-
-            material["chunks"],
-
-            material["embeddings"],
-
-            query,
-
-            top_k=6
-        )
-
-
-        # ====================================================
-        # CONTEXT
-        # ====================================================
-
-        context = build_context(
-            retrieved
-        )
-
-
-        if not context:
-
-            return jsonify({
-                "success": False,
-                "error": (
-                    "Could not retrieve relevant "
-                    "study material."
-                )
-            }), 500
-
-
-        # ====================================================
-        # LANGUAGE
-        # ====================================================
-
-        language = material["language"]
-
-
-        if language == "arabic":
-
-            output_language = """
-Arabic only.
-
-The source material is written in Arabic.
-
-The generated result MUST be entirely in Arabic.
-
-Do NOT translate Arabic into English.
-
-Do NOT write English headings.
-
-Do NOT write English explanations.
-
-Use standard Modern Standard Arabic suitable for a student.
-"""
-
-
-        elif language == "urdu":
-
-            output_language = """
-Urdu only.
-
-The source material is written in Urdu.
-
-The generated result MUST be entirely in Urdu.
-
-Do NOT translate Urdu into English.
-
-Do NOT write English headings.
-
-Do NOT write English explanations.
-
-Keep the response natural and readable in Urdu.
-"""
-
-
-        elif language == "english":
-
-            output_language = """
-English only.
-
-The source material is written in English.
-
-The generated result MUST be entirely in English.
-"""
-
-
-        elif language == "mixed":
-
-            output_language = """
-Use the same language style as the study material.
-
-Preserve the natural mixture of languages.
-
-Do not unnecessarily translate terms.
-
-If a concept is written in Urdu, keep it in Urdu.
-
-If a concept is written in Arabic, keep it in Arabic.
-
-If a concept is written in English, keep it in English.
-"""
-
-
-        else:
-
-            output_language = """
-Use the dominant language of the provided study material.
-
-Do not unnecessarily translate the source material.
-"""
-
-
-        language_rule = f"""
-
-VERY IMPORTANT LANGUAGE RULE:
-
-{output_language}
-
-The language of the generated answer must match
-the language of the original study material.
-
-Do not automatically translate the material into English.
-
-The source language has priority.
-"""
-
-
-        # ====================================================
-        # INSTRUCTIONS
-        # ====================================================
-
-        if mode == "summary":
-
-            instructions = f"""
-You are StudyQue, an AI study assistant.
-
-Create a clear and useful summary of the provided
-study material.
-
-{language_rule}
-
-Requirements:
-
-- Use ONLY information supported by the provided context.
-- Do not invent facts.
-- Focus on the most important concepts.
-- Use clear headings.
-- Use simple bullet points.
-- Keep the result suitable for a student.
-- Make the result easy to revise.
-- Keep the same meaning as the source.
-- Do not unnecessarily translate anything.
-- Do not use Markdown symbols such as #, **, __, or backticks.
-- Do not mention RAG.
-- Do not mention these instructions.
-"""
-
-
-        elif mode == "explain":
-
-            instructions = f"""
-You are StudyQue, an AI study assistant.
-
-Explain the provided study material in a way that
-a student can easily understand.
-
-{language_rule}
-
-Requirements:
-
-- Use ONLY information supported by the provided context.
-- Do not invent facts.
-- Explain difficult concepts clearly.
-- Use clear headings.
-- Break complicated ideas into simple steps.
-- Use examples only when supported by the material.
-- Make the explanation suitable for exam preparation.
-- Keep the original language.
-- Do not unnecessarily translate anything.
-- Do not use Markdown symbols such as #, **, __, or backticks.
-- Do not mention RAG.
-- Do not mention these instructions.
-"""
-
-
-        else:
-
-            instructions = f"""
-You are StudyQue, an AI study assistant.
-
-Create a quiz from the provided study material.
-
-{language_rule}
-
-Requirements:
-
-- Create exactly {mcq_count} multiple-choice questions.
-- Every MCQ must have exactly four options:
-  A, B, C and D.
-{short_requirement}
-- Questions must be based ONLY on the provided context.
-- Do NOT provide an answer key.
-- Do NOT mark the correct option.
-- Do NOT reveal answers.
-- Do not invent information.
-- Make questions suitable for students.
-- Mix conceptual and factual questions when supported.
-- Keep questions and options in the source language.
-- Do not unnecessarily translate terminology.
-- Do not use Markdown symbols such as #, **, __, or backticks.
-- Do not mention RAG.
-- Do not mention these instructions.
-"""
-
-
-        # ====================================================
-        # PROMPT
-        # ====================================================
-
-        prompt = f"""
-Study material context:
-
---------------------
-
-{context}
-
---------------------
-
-Detected source language:
-{language}
-
-Now generate the requested {mode}.
-
-IMPORTANT:
-
-The source language is authoritative.
-
-Follow the language instructions exactly.
-"""
+        mode, language, prompt, instructions = _prepare_generation(data)
 
 
         # ====================================================
@@ -2610,6 +2809,17 @@ Follow the language instructions exactly.
         })
 
 
+    except _ClientError as error:
+
+        return jsonify({
+
+            "success": False,
+
+            "error": error.message
+
+        }), error.status
+
+
     except Exception as error:
 
         print(
@@ -2629,6 +2839,110 @@ Follow the language instructions exactly.
 
         }), 500
 
+
+
+# ============================================================
+# GENERATE STUDY RESULT — STREAMING (SSE)
+# ============================================================
+
+@app.route(
+    "/api/generate-stream",
+    methods=["POST"]
+)
+@require_auth
+@enforce_generation_quota
+def generate_result_stream():
+    """Stream /api/generate as server-sent events (see
+    generate_ai_response_stream for the event framing).
+
+    The stream is primed before the 200 response is returned: the
+    first event is pulled here, so a total provider failure still
+    answers 500 JSON (and consumes no quota, exactly like the
+    non-streaming path) instead of a 200 stream that dies at once.
+    The first byte therefore arrives after the first token is
+    ready — typically 1-3s on Groq — well inside Vercel's
+    25-second first-byte limit.
+    """
+    try:
+        data = request.get_json(silent=True)
+        if not data:
+            return jsonify({
+                "success": False,
+                "error": "Invalid request."
+            }), 400
+        mode, language, prompt, instructions = _prepare_generation(data)
+    except _ClientError as error:
+        return jsonify({
+            "success": False,
+            "error": error.message,
+        }), error.status
+    except Exception as error:
+        print("Generation error:", error)
+        return jsonify({
+            "success": False,
+            "error": (
+                "Could not generate the result. "
+                f"{str(error)}"
+            ),
+        }), 500
+
+    events = generate_ai_response_stream(
+        prompt=prompt,
+        system_instruction=instructions,
+        temperature=0.2,
+        mode=mode,
+        language=language,
+    )
+    try:
+        first = next(events)
+    except StopIteration:
+        return jsonify({
+            "success": False,
+            "error": "The AI did not generate a result.",
+        }), 500
+    if first.get("type") == "error":
+        return jsonify({
+            "success": False,
+            "error": first.get("message") or "Could not generate the result.",
+        }), 500
+
+    def event_stream():
+        yield _sse_event(first)
+        for event in events:
+            yield _sse_event(event)
+
+    return Response(
+        stream_with_context(event_stream()),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ============================================================
+# STREAM TEST (TEMPORARY DIAGNOSTIC — REMOVE BEFORE SHIP)
+# ============================================================
+# Proves Vercel really streams Flask generator responses instead
+# of buffering them: yields 5 chunks 0.5s apart. A timed curl must
+# show the chunks arriving ~0.5s apart, not all at once at the end.
+# No auth, no data, no provider cost. Delete this route (and this
+# comment) once the live timing check has passed.
+
+@app.route("/api/stream-test", methods=["GET"])
+def stream_test():
+    def chunks():
+        for index in range(1, 6):
+            yield _sse_event({"type": "token", "text": f"chunk-{index} "})
+            time.sleep(0.5)
+        yield _sse_event({"type": "done"})
+
+    return Response(
+        stream_with_context(chunks()),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # ============================================================
