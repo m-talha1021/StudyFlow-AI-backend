@@ -2922,30 +2922,6 @@ def generate_result_stream():
 
 
 # ============================================================
-# STREAM TEST (TEMPORARY DIAGNOSTIC — REMOVE BEFORE SHIP)
-# ============================================================
-# Proves Vercel really streams Flask generator responses instead
-# of buffering them: yields 5 chunks 0.5s apart. A timed curl must
-# show the chunks arriving ~0.5s apart, not all at once at the end.
-# No auth, no data, no provider cost. Delete this route (and this
-# comment) once the live timing check has passed.
-
-@app.route("/api/stream-test", methods=["GET"])
-def stream_test():
-    def chunks():
-        for index in range(1, 6):
-            yield _sse_event({"type": "token", "text": f"chunk-{index} "})
-            time.sleep(0.5)
-        yield _sse_event({"type": "done"})
-
-    return Response(
-        stream_with_context(chunks()),
-        mimetype="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
-
-
-# ============================================================
 # FLASHCARDS
 # ============================================================
 
