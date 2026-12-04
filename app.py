@@ -512,7 +512,7 @@ def _generation_quota_error(uid):
     if used >= limit:
         return _quota_exceeded_response(
             "Daily AI generation limit reached "
-            f"for your {plan} plan ({limit} calls/day). Try again tomorrow.",
+            f"for your {plan} plan ({limit} calls/day). Try again tomorrow. OR Upgrade your Plan",
             _seconds_until_midnight_utc(),
             plan=plan,
         )
@@ -597,7 +597,7 @@ def check_transcription_quota(uid, audio_minutes):
         return _quota_exceeded_response(
             "Daily transcription limit reached "
             f"for your {plan} plan ({limit} audio minutes/day; "
-            f"{used:.1f} used). Try again tomorrow.",
+            f"{used:.1f} used). Try again tomorrow. OR Upgrade your Plan",
             _seconds_until_midnight_utc(),
             plan=plan,
         )
