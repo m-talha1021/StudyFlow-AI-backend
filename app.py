@@ -4977,7 +4977,7 @@ def send_newsletter():
     if not emails:
         return jsonify({"success": False, "error": "No subscribers yet — nobody to send to."}), 400
 
-    base_url = (os.getenv("BACKEND_PUBLIC_URL") or "https://study-flow-ai-backend.vercel.app").strip().rstrip("/")
+    base_url = (os.getenv("BACKEND_PUBLIC_URL") or "https://studyque-backend.vercel.app").strip().rstrip("/")
     sent = 0
     failures = []
     for email in emails:
