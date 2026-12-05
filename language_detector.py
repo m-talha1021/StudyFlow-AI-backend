@@ -24,6 +24,11 @@ def detect_language(text):
     if not text or not text.strip():
         return "unknown"
 
+    # A representative sample is enough to identify the dominant script and
+    # language. Scanning/langdetecting a whole 120k-character lecture on
+    # every generation only added latency.
+    text = text[:20000]
+
     arabic_script = 0
     latin_characters = 0
     urdu_specific = 0
@@ -66,7 +71,7 @@ def detect_language(text):
 
         # Use langdetect as an additional check
         try:
-            detected = detect(text)
+            detected = detect(text[:5000])
 
             if detected == "ur":
                 return "urdu"
@@ -87,7 +92,7 @@ def detect_language(text):
     if english_ratio > 0.50:
 
         try:
-            detected = detect(text)
+            detected = detect(text[:5000])
 
             if detected == "en":
                 return "english"

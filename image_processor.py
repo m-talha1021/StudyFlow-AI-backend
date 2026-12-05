@@ -110,6 +110,17 @@ Requirements:
     # Gemini request
     # ------------------------------------------------
 
+    config_kwargs = {
+        "temperature": 0,
+        "max_output_tokens": 4096,
+    }
+    try:
+        config_kwargs["thinking_config"] = types.ThinkingConfig(
+            thinking_level="low"
+        )
+    except Exception:
+        pass
+
     response = client.models.generate_content(
 
         model=model_name,
@@ -117,7 +128,9 @@ Requirements:
         contents=[
             prompt,
             image_part
-        ]
+        ],
+
+        config=types.GenerateContentConfig(**config_kwargs)
     )
 
 

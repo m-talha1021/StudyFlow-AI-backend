@@ -13,6 +13,7 @@ import urllib.request
 import urllib.error
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -84,9 +85,9 @@ if not GEMINI_API_KEY:
 def _build_gemini_client():
     try:
         http_options = types.HttpOptions(
-            timeout=int(os.getenv("GEMINI_TIMEOUT_MS", "45000")),
+            timeout=int(os.getenv("GEMINI_TIMEOUT_MS", "30000")),
             retry_options=types.HttpRetryOptions(
-                attempts=int(os.getenv("GEMINI_RETRY_ATTEMPTS", "2")),
+                attempts=int(os.getenv("GEMINI_RETRY_ATTEMPTS", "1")),
             ),
         )
         return genai.Client(api_key=GEMINI_API_KEY, http_options=http_options)
@@ -109,7 +110,7 @@ if GROQ_API_KEY:
     groq_client = OpenAI(
         api_key=GROQ_API_KEY,
         base_url="https://api.groq.com/openai/v1",
-        timeout=float(os.getenv("GROQ_TIMEOUT_SECONDS", "18")),
+        timeout=float(os.getenv("GROQ_TIMEOUT_SECONDS", "12")),
         max_retries=0,
     )
 
@@ -118,7 +119,7 @@ if OPENROUTER_API_KEY:
     openrouter_client = OpenAI(
         api_key=OPENROUTER_API_KEY,
         base_url="https://openrouter.ai/api/v1",
-        timeout=float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "18")),
+        timeout=float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "12")),
         max_retries=0,
         default_headers={
             "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "https://study-flow-ai-lac.vercel.app"),
@@ -130,7 +131,7 @@ openai_client = None
 if OPENAI_API_KEY and ENABLE_OPENAI_FALLBACK:
     openai_client = OpenAI(
         api_key=OPENAI_API_KEY,
-        timeout=45.0,
+        timeout=30.0,
         max_retries=0,
     )
 
@@ -910,7 +911,7 @@ def normalize_detected_language(language, text):
     ).lower().strip()
 
     arabic_count, latin_count = (
-        count_script_characters(text)
+        count_script_characters(text[:20000])
     )
 
     total_script = (
@@ -936,7 +937,7 @@ def normalize_detected_language(language, text):
             urdu_specific = len(
                 re.findall(
                     r"[ٹڈڑںھہﮯےژچگپڤ]",
-                    text
+                    text[:20000]
                 )
             )
 
@@ -1097,10 +1098,63 @@ def clean_generated_result(text):
 # AI TEXT GENERATION WITH AUTOMATIC FALLBACK
 # ============================================================
 
+
+def _output_token_budget(value, default=1800):
+    """Clamp a provider output budget to a sane, latency-aware range."""
+    try:
+        budget = int(value)
+    except (TypeError, ValueError):
+        budget = default
+    return max(128, min(budget, 8192))
+
+
+def _chat_completion_options(provider, model_name, max_output_tokens):
+    """Fast-path options for OpenAI-compatible providers.
+
+    GPT-OSS defaults to medium reasoning on Groq. StudyQue's tasks are
+    grounded extraction/generation from supplied context, so low reasoning
+    keeps quality while removing a large hidden-token delay. The explicit
+    completion cap also stops runaway answers from holding the request open.
+    """
+    budget = _output_token_budget(max_output_tokens)
+    if provider == "Groq":
+        options = {"max_completion_tokens": budget}
+        if "gpt-oss" in str(model_name).lower():
+            options["reasoning_effort"] = "low"
+            options["extra_body"] = {"include_reasoning": False}
+        return options
+    return {"max_tokens": budget}
+
+
+def _gemini_generation_config(
+    system_instruction=None,
+    temperature=0.2,
+    max_output_tokens=1800,
+    thinking_level="low",
+):
+    """Gemini config tuned for low latency without removing fallbacks."""
+    kwargs = {
+        "temperature": temperature,
+        "max_output_tokens": _output_token_budget(max_output_tokens),
+    }
+    if system_instruction:
+        kwargs["system_instruction"] = system_instruction
+    if thinking_level:
+        try:
+            kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=thinking_level
+            )
+        except Exception:
+            # Older SDKs/models: the output cap still applies.
+            pass
+    return types.GenerateContentConfig(**kwargs)
+
+
 def generate_ai_response(
     prompt,
     system_instruction=None,
-    temperature=0.2
+    temperature=0.2,
+    max_output_tokens=1800
 ):
     """Generate text with ordered fallbacks: Groq, Gemini, OpenRouter free.
 
@@ -1126,6 +1180,9 @@ def generate_ai_response(
                     model=model_name,
                     messages=messages,
                     temperature=temperature,
+                    **_chat_completion_options(
+                        "Groq", model_name, max_output_tokens
+                    ),
                 )
                 candidate = (response.choices[0].message.content or "").strip()
                 if candidate:
@@ -1149,9 +1206,10 @@ def generate_ai_response(
             response = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
-                config=types.GenerateContentConfig(
+                config=_gemini_generation_config(
                     system_instruction=system_instruction,
                     temperature=temperature,
+                    max_output_tokens=max_output_tokens,
                 ),
             )
             candidate = (getattr(response, "text", "") or "").strip()
@@ -1177,6 +1235,9 @@ def generate_ai_response(
                     model=model_name,
                     messages=messages,
                     temperature=temperature,
+                    **_chat_completion_options(
+                        "OpenRouter", model_name, max_output_tokens
+                    ),
                 )
                 candidate = (response.choices[0].message.content or "").strip()
                 if candidate:
@@ -1194,7 +1255,11 @@ def generate_ai_response(
         for model_name in OPENAI_MODELS:
             try:
                 print(f"[AI] Trying optional OpenAI model: {model_name}")
-                request_args = {"model": model_name, "input": prompt}
+                request_args = {
+                    "model": model_name,
+                    "input": prompt,
+                    "max_output_tokens": _output_token_budget(max_output_tokens),
+                }
                 if system_instruction:
                     request_args["instructions"] = system_instruction
                 response = openai_client.responses.create(**request_args)
@@ -1249,7 +1314,7 @@ def _sse_event(payload):
     return f"data: {json.dumps(payload)}\n\n"
 
 
-def _chat_token_stream(client, model_name, messages, temperature):
+def _chat_token_stream(client, provider, model_name, messages, temperature, max_output_tokens):
     """Yield text deltas from an OpenAI-compatible chat stream
     (Groq and OpenRouter both use this shape)."""
     stream = client.chat.completions.create(
@@ -1257,6 +1322,7 @@ def _chat_token_stream(client, model_name, messages, temperature):
         messages=messages,
         temperature=temperature,
         stream=True,
+        **_chat_completion_options(provider, model_name, max_output_tokens),
     )
     for chunk in stream:
         choices = getattr(chunk, "choices", None) or []
@@ -1268,14 +1334,15 @@ def _chat_token_stream(client, model_name, messages, temperature):
             yield text
 
 
-def _gemini_token_stream(model_name, prompt, system_instruction, temperature):
+def _gemini_token_stream(model_name, prompt, system_instruction, temperature, max_output_tokens):
     """Yield text deltas from a Gemini streaming generate call."""
     stream = client.models.generate_content_stream(
         model=model_name,
         contents=prompt,
-        config=types.GenerateContentConfig(
+        config=_gemini_generation_config(
             system_instruction=system_instruction,
             temperature=temperature,
+            max_output_tokens=max_output_tokens,
         ),
     )
     for chunk in stream:
@@ -1284,9 +1351,14 @@ def _gemini_token_stream(model_name, prompt, system_instruction, temperature):
             yield text
 
 
-def _openai_token_stream(model_name, prompt, system_instruction):
+def _openai_token_stream(model_name, prompt, system_instruction, max_output_tokens):
     """Yield text deltas from an OpenAI Responses API stream."""
-    request_args = {"model": model_name, "input": prompt, "stream": True}
+    request_args = {
+        "model": model_name,
+        "input": prompt,
+        "stream": True,
+        "max_output_tokens": _output_token_budget(max_output_tokens),
+    }
     if system_instruction:
         request_args["instructions"] = system_instruction
     stream = openai_client.responses.create(**request_args)
@@ -1303,6 +1375,7 @@ def generate_ai_response_stream(
     temperature=0.2,
     mode="summary",
     language="english",
+    max_output_tokens=1800,
 ):
     """Stream text with the same ordered fallbacks as
     generate_ai_response: Groq, Gemini, OpenRouter free, optional
@@ -1330,7 +1403,8 @@ def generate_ai_response_stream(
                 "Groq",
                 model_name,
                 lambda model=model_name: _chat_token_stream(
-                    groq_client, model, messages, temperature
+                    groq_client, "Groq", model, messages, temperature,
+                    max_output_tokens
                 ),
             ))
     else:
@@ -1341,7 +1415,8 @@ def generate_ai_response_stream(
             "Gemini",
             model_name,
             lambda model=model_name: _gemini_token_stream(
-                model, prompt, system_instruction, temperature
+                model, prompt, system_instruction, temperature,
+                max_output_tokens
             ),
         ))
 
@@ -1351,7 +1426,8 @@ def generate_ai_response_stream(
                 "OpenRouter",
                 model_name,
                 lambda model=model_name: _chat_token_stream(
-                    openrouter_client, model, messages, temperature
+                    openrouter_client, "OpenRouter", model, messages,
+                    temperature, max_output_tokens
                 ),
             ))
     else:
@@ -1363,7 +1439,7 @@ def generate_ai_response_stream(
                 "OpenAI",
                 model_name,
                 lambda model=model_name: _openai_token_stream(
-                    model, prompt, system_instruction
+                    model, prompt, system_instruction, max_output_tokens
                 ),
             ))
     else:
@@ -1754,7 +1830,8 @@ def rewrite_transcript_to_native_script(text, language):
         result = generate_ai_response(
             prompt=prompt,
             system_instruction=system_instruction,
-            temperature=0
+            temperature=0,
+            max_output_tokens=max(900, min(8192, len(text) // 3 + 600))
         )
         rewritten = clean_transcript_text((result.get("text") or "").strip())
         if rewritten and text_matches_language_script(rewritten, language):
@@ -1785,7 +1862,11 @@ def detect_audio_language(file_bytes, mime_type):
                     types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
                     AUDIO_LANGUAGE_PROMPT,
                 ],
-                config=types.GenerateContentConfig(temperature=0),
+                config=_gemini_generation_config(
+                    temperature=0,
+                    max_output_tokens=128,
+                    thinking_level="minimal",
+                ),
             )
             raw = (getattr(response, "text", "") or "").strip().lower()
             tokens = re.findall(r"[a-z]+", raw)
@@ -1867,9 +1948,10 @@ def transcribe_with_gemini(file_bytes, mime_type, language_hint=None, filename="
                 response = client.models.generate_content(
                     model=model_name,
                     contents=[contents_audio, prompt_text],
-                    config=types.GenerateContentConfig(
-                        temperature=0,
+                    config=_gemini_generation_config(
                         system_instruction=TRANSCRIPTION_SYSTEM_INSTRUCTION,
+                        temperature=0,
+                        max_output_tokens=8192,
                     ),
                 )
                 candidate = (getattr(response, "text", "") or "").strip()
@@ -2169,6 +2251,7 @@ def process_material():
 
         text = ""
         filenames = []
+        file_texts = []
         source = None
 
         # ====================================================
@@ -2190,21 +2273,18 @@ def process_material():
                     "error": "Please upload a maximum of 10 files at a time."
                 }), 400
 
-            extracted_parts = []
-
+            # Validate and read uploads first (request streams are not
+            # thread-safe), then extract files in parallel. Image OCR is
+            # network-bound and document parsing releases enough work to
+            # threads that a multi-file selection no longer waits for each
+            # file one after another.
+            jobs = []
             for file in uploaded_files:
-
                 if not file or file.filename == "":
                     continue
 
                 filename = file.filename
-                filenames.append(filename)
-
-                extension = filename.rsplit(
-                    ".",
-                    1
-                )[-1].lower()
-
+                extension = filename.rsplit(".", 1)[-1].lower()
                 if extension not in ALLOWED_EXTENSIONS:
                     return jsonify({
                         "success": False,
@@ -2216,90 +2296,70 @@ def process_material():
                     }), 400
 
                 file_bytes = file.read()
-
                 if not file_bytes:
                     return jsonify({
                         "success": False,
                         "error": f"The uploaded file is empty: {filename}."
                     }), 400
+                if extension in IMAGE_MIME_TYPES and len(file_bytes) > MAX_IMAGE_SIZE:
+                    return jsonify({
+                        "success": False,
+                        "error": (
+                            f"Image '{filename}' is too large. "
+                            "Please upload an image no larger than 100 MB."
+                        )
+                    }), 400
 
-                # ------------------------------------------------
-                # IMAGE
-                # ------------------------------------------------
+                filenames.append(filename)
+                jobs.append((filename, extension, file_bytes))
 
+            def extract_one(job):
+                filename, extension, file_bytes = job
                 if extension in IMAGE_MIME_TYPES:
-
-                    if len(file_bytes) > MAX_IMAGE_SIZE:
-                        return jsonify({
-                            "success": False,
-                            "error": (
-                                f"Image '{filename}' is too large. "
-                                "Please upload an image no larger than 100 MB."
-                            )
-                        }), 400
-
                     mime_type = IMAGE_MIME_TYPES[extension]
-
-                    print(f"Processing image: {filename}")
-
                     image_text = ""
                     last_image_error = None
-
                     for model_name in GEMINI_MODELS[:2]:
                         try:
-                            print(
-                                f"Trying image model: {model_name} "
-                                f"for {filename}"
-                            )
-
                             image_text = extract_image_text(
                                 image_bytes=file_bytes,
                                 mime_type=mime_type,
                                 client=client,
                                 model_name=model_name
                             )
-
                             if image_text:
-                                print(
-                                    "Image processing succeeded with: "
-                                    f"{model_name} for {filename}"
-                                )
                                 break
-
                         except Exception as error:
                             last_image_error = error
-                            print(
-                                f"{model_name} failed for image "
-                                f"{filename}:"
-                            )
-                            print(error)
-
+                            print(f"{model_name} failed for image {filename}: {error}")
                     if not image_text:
                         if last_image_error:
                             raise last_image_error
                         raise RuntimeError(
-                            f"Could not extract readable study content "
-                            f"from image: {filename}."
+                            f"Could not extract readable study content from image: {filename}."
                         )
+                    return {
+                        "filename": filename,
+                        "text": image_text.strip(),
+                    }
 
-                    extracted_parts.append(
-                        f"\n\n===== {filename} =====\n\n{image_text.strip()}"
-                    )
+                extracted_text = extract_text(file_bytes, filename) or ""
+                return {
+                    "filename": filename,
+                    "text": extracted_text.strip(),
+                }
 
-                # ------------------------------------------------
-                # PDF / DOCX / PPTX
-                # ------------------------------------------------
+            if len(jobs) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as executor:
+                    file_texts = list(executor.map(extract_one, jobs))
+            elif jobs:
+                file_texts = [extract_one(jobs[0])]
 
-                else:
-                    extracted_text = extract_text(
-                        file_bytes,
-                        filename
-                    )
-
-                    if extracted_text and extracted_text.strip():
-                        extracted_parts.append(
-                            f"\n\n===== {filename} =====\n\n{extracted_text.strip()}"
-                        )
+            extracted_parts = [
+                f"\n\n===== {item['filename']} =====\n\n{item['text']}"
+                for item in file_texts
+                if item["text"]
+            ]
 
             if not extracted_parts:
                 return jsonify({
@@ -2381,7 +2441,10 @@ def process_material():
             "language": language,
             "chunks": len(chunks),
             # Send the full bounded material back to the authenticated frontend.
-            "materialText": text[:int(os.getenv("MAX_MATERIAL_CHARS", "120000"))]
+            "materialText": text[:int(os.getenv("MAX_MATERIAL_CHARS", "120000"))],
+            # Per-file text lets the frontend cache extraction results, so
+            # adding/removing one file does not re-analyse every other file.
+            "fileTexts": file_texts
         })
 
     except Exception as error:
@@ -2776,7 +2839,15 @@ The source language is authoritative.
 
 Follow the language instructions exactly.
 """
-    return mode, language, prompt, instructions
+    if mode == "summary":
+        max_output_tokens = 1600
+    elif mode == "explain":
+        max_output_tokens = 2000
+    else:
+        max_output_tokens = min(
+            3600, 700 + (mcq_count or 10) * 100 + (short_count or 0) * 80
+        )
+    return mode, language, prompt, instructions, max_output_tokens
 
 
 # ============================================================
@@ -2807,7 +2878,7 @@ def generate_result():
             }), 400
 
 
-        mode, language, prompt, instructions = _prepare_generation(data)
+        mode, language, prompt, instructions, max_output_tokens = _prepare_generation(data)
 
 
         # ====================================================
@@ -2817,7 +2888,8 @@ def generate_result():
         ai_result = generate_ai_response(
             prompt=prompt,
             system_instruction=instructions,
-            temperature=0.2
+            temperature=0.2,
+            max_output_tokens=max_output_tokens
         )
 
         result = ai_result["text"].strip()
@@ -2920,7 +2992,7 @@ def generate_result_stream():
                 "success": False,
                 "error": "Invalid request."
             }), 400
-        mode, language, prompt, instructions = _prepare_generation(data)
+        mode, language, prompt, instructions, max_output_tokens = _prepare_generation(data)
     except _ClientError as error:
         return jsonify({
             "success": False,
@@ -2942,6 +3014,7 @@ def generate_result_stream():
         temperature=0.2,
         mode=mode,
         language=language,
+        max_output_tokens=max_output_tokens,
     )
     try:
         first = next(events)
@@ -3041,10 +3114,10 @@ Do not unnecessarily translate the source.
             material["chunks"],
             material["embeddings"],
             query,
-            top_k=min(10, max(6, count))
+            top_k=min(8, max(6, count // 2 + 4))
         )
 
-        context = build_context(retrieved)
+        context = build_context(retrieved, max_chars=12000)
 
         if not context:
             return jsonify({
@@ -3105,7 +3178,8 @@ Return ONLY the JSON array requested above.
         ai_result = generate_ai_response(
             prompt=prompt,
             system_instruction=instructions,
-            temperature=0.2
+            temperature=0.2,
+            max_output_tokens=350 + count * 115
         )
 
         raw = ai_result["text"].strip()
@@ -3388,10 +3462,10 @@ Do not unnecessarily translate the source.
             material["chunks"],
             material["embeddings"],
             query,
-            top_k=8
+            top_k=7
         )
 
-        context = build_context(retrieved)
+        context = build_context(retrieved, max_chars=10500)
 
         if not context:
             return jsonify({
@@ -3478,7 +3552,8 @@ Return ONLY the JSON object requested above.
             ai_result = generate_ai_response(
                 prompt=request_prompt,
                 system_instruction=instructions,
-                temperature=0.1 if attempt else 0.2
+                temperature=0.1 if attempt else 0.2,
+                max_output_tokens=1900
             )
             raw = ai_result.get("text", "") if isinstance(ai_result, dict) else str(ai_result)
             try:
@@ -3573,10 +3648,10 @@ def generate_test_concepts():
             material["chunks"],
             material["embeddings"],
             query,
-            top_k=min(18, max(10, count // 2))
+            top_k=min(12, max(8, count // 2 + 2))
         )
 
-        context = build_context(retrieved)
+        context = build_context(retrieved, max_chars=18000)
 
         if not context:
             return jsonify({
@@ -3702,7 +3777,8 @@ Return ONLY the requested JSON array.
             ai_result = generate_ai_response(
                 prompt=request_prompt,
                 system_instruction=instructions,
-                temperature=0.1 if attempt else 0.2
+                temperature=0.1 if attempt else 0.2,
+                max_output_tokens=500 + count * 155
             )
             raw = ai_result.get("text", "") if isinstance(ai_result, dict) else str(ai_result)
             try:
@@ -3877,7 +3953,7 @@ def chat_with_material():
 
             question,
 
-            top_k=6
+            top_k=5
         )
 
 
@@ -4088,7 +4164,8 @@ the study material above.
         ai_result = generate_ai_response(
             prompt=prompt,
             system_instruction=instructions,
-            temperature=0.2
+            temperature=0.2,
+            max_output_tokens=950
         )
 
         answer = ai_result["text"].strip()
@@ -4309,8 +4386,8 @@ def oral_exam():
         if not request_material:
             raise ValueError("Please upload or paste study material first.")
         chunks = request_material["chunks"]
-        retrieved = retrieve_chunks(chunks, [], query, top_k=min(8, len(chunks)))
-        return build_context(retrieved)
+        retrieved = retrieve_chunks(chunks, [], query, top_k=min(6, len(chunks)))
+        return build_context(retrieved, max_chars=9000)
 
     try:
         data = request.get_json(silent=True) or {}
@@ -4349,7 +4426,8 @@ Create ONE short, clear oral question from the provided study material. Use ONLY
                     "Generate the first oral-exam question."
                 ),
                 system_instruction=instructions,
-                temperature=0.2
+                temperature=0.2,
+                max_output_tokens=550
             )
             ai_text = ai_result.get("text") if isinstance(ai_result, dict) else ai_result
             item = parse_json(ai_text)
@@ -4399,14 +4477,20 @@ Create ONE short, clear oral question from the provided study material. Use ONLY
                 "error": "No spoken answer was detected."
             }), 400
 
-        # IMPORTANT: pass retrieved chunks to build_context, matching the
-        # successful question-generation path. Do not pass raw stored chunks.
+        # One provider call evaluates the answer AND prepares the next
+        # question. This used to be two sequential AI calls, so every oral
+        # answer waited for evaluation, then waited again for generation.
+        current_number = session["question_number"]
+        is_final_question = current_number >= session["total_questions"]
         context = oral_context(
-            f"Find information relevant to this oral-exam question: {session['question']}"
+            f"Find information relevant to this oral-exam question: {session['question']}. "
+            "Also find another important concept or fact for a different short oral question."
         )
         evaluation_instructions = f"""You are evaluating a student's spoken answer in an oral exam.
 {language_rule}
-Use ONLY the study material. Compare the student's answer with the reference answer and accept different wording when meaning is correct. Return ONLY JSON: {{"correct":true,"feedback":"Very short feedback starting with Correct or Incorrect.","score":1}}. score must be 1 or 0. Do not punish minor transcription or grammar differences when meaning is correct."""
+Use ONLY the study material. Compare the student's answer with the reference answer and accept different wording when meaning is correct. Do not punish minor transcription or grammar differences when meaning is correct.
+{"This is the final question, so next_question and next_reference_answer must be empty strings." if is_final_question else "Also generate ONE short oral question from the study material, different from the previous question, with its short reference answer."}
+Return ONLY JSON: {{"correct":true,"feedback":"Very short feedback starting with Correct or Incorrect.","score":1,"next_question":"short question or empty","next_reference_answer":"short correct answer or empty"}}. score must be 1 or 0."""
         evaluation_prompt = (
             f"STUDY MATERIAL:\n{context}\n\n"
             f"QUESTION:\n{session['question']}\n\n"
@@ -4416,7 +4500,8 @@ Use ONLY the study material. Compare the student's answer with the reference ans
         evaluation_result = generate_ai_response(
             prompt=evaluation_prompt,
             system_instruction=evaluation_instructions,
-            temperature=0.1
+            temperature=0.1,
+            max_output_tokens=750
         )
         evaluation_text = (
             evaluation_result.get("text")
@@ -4425,13 +4510,20 @@ Use ONLY the study material. Compare the student's answer with the reference ans
         )
         evaluation = parse_json(evaluation_text)
         correct = bool(evaluation.get("correct", False))
-        session["score"] += 1 if correct else 0
         feedback = str(
             evaluation.get("feedback", "Correct." if correct else "Incorrect.")
         ).strip()
-        current_number = session["question_number"]
+        next_question = str(evaluation.get("next_question", "")).strip()
+        next_reference_answer = str(
+            evaluation.get("next_reference_answer", "")
+        ).strip()
 
-        if current_number >= session["total_questions"]:
+        if not is_final_question and (not next_question or not next_reference_answer):
+            raise ValueError("The AI did not return a valid next oral question.")
+
+        session["score"] += 1 if correct else 0
+
+        if is_final_question:
             score = session["score"]
             total = session["total_questions"]
             oral_exam_sessions.pop(session_id, None)
@@ -4444,31 +4536,6 @@ Use ONLY the study material. Compare the student's answer with the reference ans
                 "total_questions": total,
                 "final_message": f"Oral test complete. You scored {score} out of {total}."
             })
-
-        next_context = oral_context(
-            "Find another important concept or fact for a short oral question. "
-            f"Avoid repeating this question: {session['question']}"
-        )
-        next_instructions = f"""You are StudyQue conducting an oral exam.
-{language_rule}
-Generate ONE short oral question from the study material, different from the previous question. Use ONLY the material. Return ONLY JSON: {{"question":"short question","reference_answer":"short correct answer"}}"""
-        next_prompt = (
-            f"STUDY MATERIAL:\n{next_context}\n\n"
-            f"PREVIOUS QUESTION:\n{session['question']}\n\n"
-            "Generate the next oral question."
-        )
-        next_result = generate_ai_response(
-            prompt=next_prompt,
-            system_instruction=next_instructions,
-            temperature=0.2
-        )
-        next_text = next_result.get("text") if isinstance(next_result, dict) else next_result
-        next_item = parse_json(next_text)
-        next_question = str(next_item.get("question", "")).strip()
-        next_reference_answer = str(next_item.get("reference_answer", "")).strip()
-
-        if not next_question or not next_reference_answer:
-            raise ValueError("The AI did not return a valid next oral question.")
 
         next_number = current_number + 1
         session.update(
