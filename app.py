@@ -924,13 +924,17 @@ def add_security_and_cors_headers(response):
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
     response.headers["Strict-Transport-Security"] = (
-        "max-age=31536000; includeSubDomains"
+        "max-age=63072000; includeSubDomains; preload"
     )
     response.headers["X-Request-ID"] = getattr(
         g, "request_id", uuid.uuid4().hex
     )
     if request.path.startswith("/api/"):
+        # Authenticated/AI API responses must never be stored by browsers
+        # or shared CDN caches.
         response.headers["Cache-Control"] = "no-store"
+        response.headers["CDN-Cache-Control"] = "no-store"
+        response.headers["Vercel-CDN-Cache-Control"] = "no-store"
     response.headers.pop("Server", None)
 
     # Also add CORS headers to error responses so the browser can
