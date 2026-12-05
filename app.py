@@ -8,6 +8,7 @@ import threading
 import time
 import wave
 import json
+import urllib.parse
 import urllib.request
 import urllib.error
 
@@ -359,6 +360,20 @@ def require_auth(route):
         if not uid:
             return _auth_error_response("Invalid Firebase ID token.", 401)
         g.firebase_uid = uid
+        g.firebase_email = (decoded or {}).get("email")
+        return route(*args, **kwargs)
+    return wrapper
+
+
+def require_owner(route):
+    """Owner-only routes (newsletter sending): the verified Firebase
+    email must match OWNER_EMAIL. Stack under @require_auth."""
+    @wraps(route)
+    def wrapper(*args, **kwargs):
+        owner = (os.getenv("OWNER_EMAIL") or "0562talha@gmail.com").strip().lower()
+        email = (getattr(g, "firebase_email", None) or "").strip().lower()
+        if not email or email != owner:
+            return _auth_error_response("This action is owner-only.", 403)
         return route(*args, **kwargs)
     return wrapper
 
@@ -4666,6 +4681,163 @@ def subscribe_newsletter():
         app.logger.error("Newsletter signup failed (%s)", error)
         return jsonify({"success": False, "error": "Could not save your signup. Try again later."}), 500
     return jsonify({"success": True, "message": "Subscribed."}), 200
+
+
+_newsletter_last_send_at = 0.0
+
+
+def _newsletter_unsubscribe_token(email):
+    secret = (os.getenv("NEWSLETTER_SECRET") or os.getenv("RESEND_API_KEY") or "").strip()
+    return hashlib.sha256(f"{email}|{secret}".encode("utf-8")).hexdigest()[:32]
+
+
+def _newsletter_subscribers():
+    docs = _FIRESTORE_CLIENT.collection("newsletter_subscribers").stream()
+    emails = []
+    for doc in docs:
+        data = doc.to_dict() or {}
+        email = str(data.get("email", "")).strip().lower()
+        if email:
+            emails.append(email)
+    return sorted(set(emails))
+
+
+@app.route("/api/newsletter/subscribers", methods=["GET", "OPTIONS"])
+@require_auth
+@require_owner
+def list_newsletter_subscribers():
+    """Owner-only: how many people are on the newsletter list."""
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not FIREBASE_AUTH_ENABLED or _FIRESTORE_CLIENT is None:
+        return jsonify({"success": False, "error": "Newsletter storage is not available right now."}), 503
+    try:
+        emails = _newsletter_subscribers()
+    except Exception as error:
+        app.logger.error("Newsletter subscriber list failed (%s)", error)
+        return jsonify({"success": False, "error": "Could not load subscribers."}), 500
+    return jsonify({"success": True, "count": len(emails), "subscribers": emails}), 200
+
+
+@app.route("/api/newsletter/send", methods=["POST", "OPTIONS"])
+@require_auth
+@require_owner
+def send_newsletter():
+    """Owner-only: email every subscriber via Resend.
+
+    One email per subscriber so each unsubscribe link is personal.
+    A 10-minute cooldown stops accidental double-sends. Note: with
+    Resend's onboarding@resend.dev test sender, Resend only delivers
+    to the account owner's own address — sending to real subscribers
+    needs a verified domain in Resend + RESEND_FROM_EMAIL on it.
+    """
+    global _newsletter_last_send_at
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not FIREBASE_AUTH_ENABLED or _FIRESTORE_CLIENT is None:
+        return jsonify({"success": False, "error": "Newsletter storage is not available right now."}), 503
+
+    data = request.get_json(silent=True) or {}
+    subject = str(data.get("subject", "")).strip()
+    body = str(data.get("body", "")).strip()
+    if not subject or len(subject) > 200:
+        return jsonify({"success": False, "error": "Add a subject (200 characters or fewer)."}), 400
+    if not body or len(body) > 20000:
+        return jsonify({"success": False, "error": "Add a message (20000 characters or fewer)."}), 400
+
+    api_key = (os.getenv("RESEND_API_KEY") or "").strip()
+    sender = (os.getenv("RESEND_FROM_EMAIL") or "StudyQue <onboarding@resend.dev>").strip()
+    if not api_key:
+        return jsonify({"success": False, "error": "Email sending is not configured. Set RESEND_API_KEY in Vercel."}), 503
+
+    now = time.monotonic()
+    wait = 600 - (now - _newsletter_last_send_at)
+    if _newsletter_last_send_at and wait > 0:
+        minutes = max(1, int(wait // 60) + 1)
+        return jsonify({"success": False, "error": f"A newsletter was sent recently. Wait about {minutes} minute(s) before sending another."}), 409
+
+    try:
+        emails = _newsletter_subscribers()
+    except Exception as error:
+        app.logger.error("Newsletter subscriber list failed (%s)", error)
+        return jsonify({"success": False, "error": "Could not load subscribers."}), 500
+    if not emails:
+        return jsonify({"success": False, "error": "No subscribers yet — nobody to send to."}), 400
+
+    base_url = (os.getenv("BACKEND_PUBLIC_URL") or "https://study-flow-ai-backend.vercel.app").strip().rstrip("/")
+    sent = 0
+    failures = []
+    for email in emails:
+        token = _newsletter_unsubscribe_token(email)
+        unsubscribe_url = f"{base_url}/api/newsletter/unsubscribe?email={urllib.parse.quote(email)}&token={token}"
+        text = (
+            f"{body}\n\n"
+            "—\n"
+            "You're receiving this because you subscribed on StudyQue.\n"
+            f"Unsubscribe: {unsubscribe_url}\n"
+        )
+        payload = {"from": sender, "to": [email], "subject": subject, "text": text}
+        req = urllib.request.Request(
+            "https://api.resend.com/emails",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "StudyQue",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as response:
+                response.read()
+            sent += 1
+        except urllib.error.HTTPError as error:
+            details = error.read().decode("utf-8", errors="replace")
+            app.logger.error("Newsletter send to %s rejected (HTTP %s): %s", email, error.code, details[:500])
+            failures.append(f"{email}: Resend rejected it (HTTP {error.code})")
+        except Exception as error:
+            app.logger.error("Newsletter send to %s failed (%s)", email, error)
+            failures.append(f"{email}: could not send")
+
+    if sent:
+        _newsletter_last_send_at = time.monotonic()
+    return jsonify({
+        "success": sent > 0,
+        "sent": sent,
+        "failed": len(failures),
+        "total": len(emails),
+        "errors": failures[:5],
+        "message": f"Sent to {sent} of {len(emails)} subscriber(s).",
+    }), 200
+
+
+@app.route("/api/newsletter/unsubscribe", methods=["GET"])
+def unsubscribe_newsletter():
+    """Public unsubscribe link from the email footer (token-checked)."""
+    email = (request.args.get("email") or "").strip().lower()
+    token = (request.args.get("token") or "").strip()
+    page = (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>StudyQue newsletter</title></head>"
+        "<body style=\"font-family:system-ui,sans-serif;background:#f7f7fd;color:#0f172a;"
+        "display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:24px\">"
+        "<main style=\"max-width:420px;text-align:center\">"
+        "<h1 style=\"font-size:24px\">{heading}</h1><p>{message}</p>"
+        "<p><a href=\"https://study-flow-ai-lac.vercel.app\" style=\"color:#4f46e5\">Back to StudyQue</a></p>"
+        "</main></body></html>"
+    )
+    if not email or token != _newsletter_unsubscribe_token(email):
+        return Response(page.format(heading="Link not valid", message="This unsubscribe link is not valid. If you keep getting emails, contact us from the About page."), status=400, mimetype="text/html")
+    if not FIREBASE_AUTH_ENABLED or _FIRESTORE_CLIENT is None:
+        return Response(page.format(heading="Try again later", message="Unsubscribe is not available right now. Please try again later."), status=503, mimetype="text/html")
+    try:
+        doc_id = hashlib.sha256(email.encode("utf-8")).hexdigest()
+        _FIRESTORE_CLIENT.collection("newsletter_subscribers").document(doc_id).delete()
+    except Exception as error:
+        app.logger.error("Newsletter unsubscribe failed (%s)", error)
+        return Response(page.format(heading="Try again later", message="We could not unsubscribe you just now. Please try again later."), status=500, mimetype="text/html")
+    return Response(page.format(heading="You're unsubscribed", message="You will not receive the StudyQue newsletter anymore."), status=200, mimetype="text/html")
 
 
 @app.route("/api/billing/checkout", methods=["POST", "OPTIONS"])
