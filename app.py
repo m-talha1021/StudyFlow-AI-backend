@@ -125,7 +125,7 @@ if OPENROUTER_API_KEY:
         timeout=float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "12")),
         max_retries=0,
         default_headers={
-            "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "https://study-flow-ai-lac.vercel.app"),
+            "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "https://studyque-lac.vercel.app"),
             "X-Title": os.getenv("OPENROUTER_APP_NAME", "StudyQue"),
         },
     )
@@ -713,16 +713,16 @@ FRONTEND_ORIGINS = {
     origin.strip().rstrip("/")
     for origin in os.getenv(
         "FRONTEND_ORIGINS",
-        "https://study-flow-ai-lac.vercel.app,http://localhost:5173"
+        "https://studyque-lac.vercel.app,http://localhost:5173"
     ).split(",")
     if origin.strip()
 }
 
 # The project's own Vercel production, preview and branch URLs all share
-# the "study-flow-" prefix. This keeps preview deployments working without
+# the "studyque-" / "study-flow-" prefix. This keeps preview deployments working without
 # opening CORS to every unrelated vercel.app app.
 VERCEL_PREVIEW_ORIGIN_PATTERN = re.compile(
-    r"^https://study-flow-[a-z0-9-]+\.vercel\.app$",
+    r"^https://(studyque|study-flow)-[a-z0-9-]+\.vercel\.app$",
     re.IGNORECASE
 )
 
@@ -5037,7 +5037,7 @@ def unsubscribe_newsletter():
         "display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:24px\">"
         "<main style=\"max-width:420px;text-align:center\">"
         "<h1 style=\"font-size:24px\">{heading}</h1><p>{message}</p>"
-        "<p><a href=\"https://study-flow-ai-lac.vercel.app\" style=\"color:#4f46e5\">Back to StudyQue</a></p>"
+        "<p><a href=\"https://studyque-lac.vercel.app\" style=\"color:#4f46e5\">Back to StudyQue</a></p>"
         "</main></body></html>"
     )
     if not email or token != _newsletter_unsubscribe_token(email):
@@ -5074,9 +5074,9 @@ def create_billing_checkout():
     success_url = str(data.get("success_url") or "").strip()
     cancel_url = str(data.get("cancel_url") or "").strip()
     if not success_url:
-        success_url = "https://study-flow-ai-lac.vercel.app/dashboard?billing=success"
+        success_url = "https://studyque-lac.vercel.app/dashboard?billing=success"
     if not cancel_url:
-        cancel_url = "https://study-flow-ai-lac.vercel.app/dashboard?billing=cancelled"
+        cancel_url = "https://studyque-lac.vercel.app/dashboard?billing=cancelled"
 
     try:
         stripe_lib.api_key = secret_key
