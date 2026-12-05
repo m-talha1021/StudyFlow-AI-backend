@@ -2,6 +2,7 @@ import os
 import io
 import re
 import base64
+import hashlib
 import tempfile
 import threading
 import time
@@ -396,6 +397,7 @@ RATE_LIMIT_REQUESTS_PER_MINUTE = int(
     os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE", "120")
 )
 FEEDBACK_PER_HOUR = int(os.getenv("FEEDBACK_PER_HOUR", "10"))
+NEWSLETTER_PER_HOUR_PER_IP = int(os.getenv("NEWSLETTER_PER_HOUR_PER_IP", "5"))
 
 # Plan -> (generation calls/day, transcription minutes/day). The free
 # entry tracks the env-var limits above; Pro is fixed at 150/280 (the
@@ -453,6 +455,7 @@ _usage_lock = threading.Lock()
 _daily_usage = {}
 # client ip -> deque of monotonic timestamps (last 60s)
 _ip_requests = {}
+_newsletter_signups = {}
 
 
 def _seconds_until_midnight_utc():
@@ -565,6 +568,38 @@ def enforce_feedback_limit(route):
             with _usage_lock:
                 entry = _usage_for(uid)
                 entry["feedback"][hour] = entry["feedback"].get(hour, 0) + 1
+        return response
+    return wrapper
+
+
+def enforce_newsletter_limit(route):
+    """Light per-IP limit for /api/newsletter: NEWSLETTER_PER_HOUR_PER_IP/hour.
+
+    Public route (no Firebase uid), so the cap is keyed by client IP.
+    In-memory and per-instance, like the other limits.
+    """
+    @wraps(route)
+    def wrapper(*args, **kwargs):
+        if request.method != "POST":
+            return route(*args, **kwargs)
+        ip = _client_ip()
+        hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
+        error = None
+        with _usage_lock:
+            used = _newsletter_signups.get(ip, {}).get(hour, 0)
+            if used >= NEWSLETTER_PER_HOUR_PER_IP:
+                error = _quota_exceeded_response(
+                    "Too many signups from this address "
+                    f"({NEWSLETTER_PER_HOUR_PER_IP}/hour). Try again later.",
+                    3600,
+                )
+        if error is not None:
+            return error
+        response = route(*args, **kwargs)
+        if 200 <= _response_status(response) < 300:
+            with _usage_lock:
+                entry = _newsletter_signups.setdefault(ip, {})
+                entry[hour] = entry.get(hour, 0) + 1
         return response
     return wrapper
 
@@ -4592,6 +4627,45 @@ def _find_uid_by_stripe_customer(stripe_customer_id):
     except Exception as error:
         print(f"[Billing] Stripe-customer lookup failed ({error})")
     return None
+
+
+@app.route("/api/newsletter", methods=["POST", "OPTIONS"])
+@enforce_newsletter_limit
+def subscribe_newsletter():
+    """Public newsletter signup: no auth (signed-out visitors subscribe
+    from the welcome page). Validates the address, caps signups per IP
+    per hour, and stores it in Firestore via Admin SDK (bypasses the
+    client rules, so no rules publish is needed). Same address twice
+    is still a success — never leak whether an address is subscribed.
+    """
+    if request.method == "OPTIONS":
+        return ("", 204)
+
+    if not FIREBASE_AUTH_ENABLED or _FIRESTORE_CLIENT is None:
+        return jsonify({
+            "success": False,
+            "error": "Newsletter signup is not available right now. Try again later.",
+        }), 503
+
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email", "")).strip().lower()
+    if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email or ""):
+        return jsonify({"success": False, "error": "Enter a valid email address."}), 400
+
+    doc_id = hashlib.sha256(email.encode("utf-8")).hexdigest()
+    try:
+        _FIRESTORE_CLIENT.collection("newsletter_subscribers").document(doc_id).set(
+            {
+                "email": email,
+                "subscribed_at": datetime.now(timezone.utc),
+                "source": "website",
+            },
+            merge=True,
+        )
+    except Exception as error:
+        app.logger.error("Newsletter signup failed (%s)", error)
+        return jsonify({"success": False, "error": "Could not save your signup. Try again later."}), 500
+    return jsonify({"success": True, "message": "Subscribed."}), 200
 
 
 @app.route("/api/billing/checkout", methods=["POST", "OPTIONS"])
