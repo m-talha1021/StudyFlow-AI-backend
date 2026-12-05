@@ -2,13 +2,91 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "routes": [
     {
-      "src": "/(?i)(?:\\.env|\\.git|\\.aws|\\.svn|wp-admin|wp-content|wp-includes|wp-login\\.php|xmlrpc\\.php|phpmyadmin|adminer|cgi-bin|actuator|server-status)(?:/.*)?",
+      "src": "/\\.env(.*)",
       "mitigate": {
         "action": "deny"
       }
     },
     {
-      "src": "/(?i).*\\.(?:php|asp|aspx|jsp|cgi|sh|sql|bak|ini|log)$",
+      "src": "/\\.git(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/\\.aws(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/\\.svn(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/wp-admin(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/wp-content(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/wp-includes(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/wp-login\\.php(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/xmlrpc\\.php(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/phpmyadmin(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/adminer(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/cgi-bin(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/actuator(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/server-status(.*)",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/.*\\.(php|asp|aspx|jsp|cgi|sh|sql|bak|ini|log)",
       "mitigate": {
         "action": "deny"
       }
@@ -20,7 +98,7 @@
           "type": "header",
           "key": "user-agent",
           "value": {
-            "re": "(?i)(sqlmap|nikto|nmap|masscan|zgrab|hydra|acunetix|netsparker|wpscan|gobuster)"
+            "re": "([Ss]qlmap|[Nn]ikto|[Nn]map|[Mm]asscan|[Zz]grab|[Hh]ydra|[Aa]cunetix|[Nn]etsparker|[Ww]pscan|[Gg]obuster)"
           }
         }
       ],
@@ -60,25 +138,6 @@
         "DELETE",
         "TRACE",
         "CONNECT"
-      ],
-      "mitigate": {
-        "action": "deny"
-      }
-    },
-    {
-      "src": "/api/(.*)",
-      "methods": [
-        "POST",
-        "OPTIONS"
-      ],
-      "has": [
-        {
-          "type": "header",
-          "key": "origin",
-          "value": {
-            "re": "^(?!https://study-flow-ai-lac\\.vercel\\.app$|https://study-flow-[a-z0-9-]+\\.vercel\\.app$|https?://localhost(?::[0-9]+)?$|https?://127\\.0\\.0\\.1(?::[0-9]+)?$).+"
-          }
-        }
       ],
       "mitigate": {
         "action": "deny"
