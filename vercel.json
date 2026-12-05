@@ -1,1 +1,88 @@
-{"$schema":"https://openapi.vercel.sh/vercel.json"}
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "routes": [
+    {
+      "src": "/(?i)(?:\\.env|\\.git|\\.aws|\\.svn|wp-admin|wp-content|wp-includes|wp-login\\.php|xmlrpc\\.php|phpmyadmin|adminer|cgi-bin|actuator|server-status)(?:/.*)?",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/(?i).*\\.(?:php|asp|aspx|jsp|cgi|sh|sql|bak|ini|log)$",
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/(.*)",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": {
+            "re": "(?i)(sqlmap|nikto|nmap|masscan|zgrab|hydra|acunetix|netsparker|wpscan|gobuster)"
+          }
+        }
+      ],
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/(.*)",
+      "has": [
+        {
+          "type": "header",
+          "key": "x-http-method-override"
+        }
+      ],
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/(.*)",
+      "has": [
+        {
+          "type": "header",
+          "key": "x-http-method"
+        }
+      ],
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/(.*)",
+      "methods": [
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "TRACE",
+        "CONNECT"
+      ],
+      "mitigate": {
+        "action": "deny"
+      }
+    },
+    {
+      "src": "/api/(.*)",
+      "methods": [
+        "POST",
+        "OPTIONS"
+      ],
+      "has": [
+        {
+          "type": "header",
+          "key": "origin",
+          "value": {
+            "re": "^(?!https://study-flow-ai-lac\\.vercel\\.app$|https://study-flow-[a-z0-9-]+\\.vercel\\.app$|https?://localhost(?::[0-9]+)?$|https?://127\\.0\\.0\\.1(?::[0-9]+)?$).+"
+          }
+        }
+      ],
+      "mitigate": {
+        "action": "deny"
+      }
+    }
+  ]
+}

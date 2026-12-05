@@ -11,6 +11,8 @@ import json
 import urllib.parse
 import urllib.request
 import urllib.error
+import uuid
+import ipaddress
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -38,6 +40,7 @@ from rag import (
 )
 
 from pdf_generator import generate_pdf
+from waf import inspect_request as waf_inspect_request
 
 
 # ============================================================
@@ -661,10 +664,24 @@ def record_transcription_usage(uid, audio_minutes):
 
 
 def _client_ip():
+    # Vercel sets X-Real-IP / X-Forwarded-For at its edge. Validate the
+    # value before using it as a rate-limit/WAF key so a malformed header
+    # cannot create unbounded or misleading buckets.
+    candidates = []
+    real_ip = (request.headers.get("X-Real-IP") or "").strip()
+    if real_ip:
+        candidates.append(real_ip)
     forwarded = request.headers.get("X-Forwarded-For") or ""
     if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.remote_addr or "unknown"
+        candidates.append(forwarded.split(",")[0].strip())
+    if request.remote_addr:
+        candidates.append(request.remote_addr)
+    for candidate in candidates:
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            continue
+    return "unknown"
 
 
 # ============================================================
@@ -749,6 +766,108 @@ CORS(
 )
 
 
+# ============================================================
+# WEB APPLICATION FIREWALL (WAF)
+# ============================================================
+# Application-level WAF for the API. It blocks scanner paths, traversal,
+# common attack signatures in URLs/headers, disallowed methods/origins,
+# wrong content types, and endpoint-specific oversized bodies before auth
+# or AI provider work runs. It intentionally does not scan study-material
+# bodies, where SQL/XSS/code examples are legitimate content.
+# WAF_MODE=log records violations without blocking (rollback/diagnostic);
+# the default is block. WAF_ENABLED=false disables inspection entirely.
+WAF_ENABLED = os.getenv("WAF_ENABLED", "true").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+WAF_MODE = os.getenv("WAF_MODE", "block").strip().lower()
+_WAF_VIOLATIONS = {}
+_WAF_BANNED_UNTIL = {}
+_WAF_VIOLATION_LIMIT = 20
+_WAF_VIOLATION_WINDOW_SECONDS = 600
+_WAF_BAN_SECONDS = 600
+_WAF_MAX_TRACKED_IPS = 10000
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+
+
+def _waf_response(decision, request_id):
+    response = jsonify({
+        "success": False,
+        "error": decision.message,
+        "code": "WAF_BLOCKED",
+        "request_id": request_id,
+    })
+    response.status_code = decision.status
+    response.headers["X-StudyQue-WAF"] = "blocked"
+    return response
+
+
+@app.before_request
+def enforce_waf():
+    incoming_request_id = (request.headers.get("X-Request-ID") or "").strip()
+    g.request_id = (
+        incoming_request_id
+        if _REQUEST_ID_RE.fullmatch(incoming_request_id)
+        else uuid.uuid4().hex
+    )
+    if not WAF_ENABLED:
+        return None
+
+    ip = _client_ip()
+    now = time.monotonic()
+    with _usage_lock:
+        banned_until = _WAF_BANNED_UNTIL.get(ip, 0)
+        if banned_until > now:
+            retry_after = max(1, int(banned_until - now))
+            response = jsonify({
+                "success": False,
+                "error": "Too many blocked requests. Try again later.",
+                "code": "WAF_TEMPORARY_BAN",
+                "request_id": g.request_id,
+            })
+            response.status_code = 403
+            response.headers["Retry-After"] = str(retry_after)
+            response.headers["X-StudyQue-WAF"] = "blocked"
+            return response
+        if banned_until:
+            _WAF_BANNED_UNTIL.pop(ip, None)
+
+    decision = waf_inspect_request(
+        method=request.method,
+        path=request.path,
+        query_string=request.query_string.decode("latin-1"),
+        headers=request.headers,
+        content_length=request.content_length,
+        origin_allowed=is_allowed_origin,
+    )
+    if decision.allowed:
+        return None
+
+    safe_path = re.sub(r"[^A-Za-z0-9/._-]", "_", request.path)[:300]
+    print(
+        f"[WAF] {'would-block' if WAF_MODE == 'log' else 'blocked'} "
+        f"rule={decision.rule} method={request.method} path={safe_path} "
+        f"ip={ip} request_id={g.request_id}"
+    )
+    if WAF_MODE == "log":
+        return None
+
+    if decision.high_confidence:
+        with _usage_lock:
+            violations = _WAF_VIOLATIONS.get(ip)
+            if violations is None:
+                violations = deque()
+                _WAF_VIOLATIONS[ip] = violations
+                if len(_WAF_VIOLATIONS) > _WAF_MAX_TRACKED_IPS:
+                    _WAF_VIOLATIONS.pop(next(iter(_WAF_VIOLATIONS)))
+            while violations and violations[0] <= now - _WAF_VIOLATION_WINDOW_SECONDS:
+                violations.popleft()
+            violations.append(now)
+            if len(violations) >= _WAF_VIOLATION_LIMIT:
+                _WAF_BANNED_UNTIL[ip] = now + _WAF_BAN_SECONDS
+                violations.clear()
+    return _waf_response(decision, g.request_id)
+
+
 @app.before_request
 def handle_cors_preflight():
     # Explicitly answer browser preflight requests.
@@ -790,7 +909,30 @@ def enforce_global_rate_limit():
 
 
 @app.after_request
-def add_cors_headers(response):
+def add_security_and_cors_headers(response):
+    # Security headers on every backend response, including WAF/auth errors.
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = (
+        "camera=(), microphone=(), geolocation=()"
+    )
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; frame-ancestors 'none'; "
+        "base-uri 'none'; form-action 'none'"
+    )
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+    response.headers["Strict-Transport-Security"] = (
+        "max-age=31536000; includeSubDomains"
+    )
+    response.headers["X-Request-ID"] = getattr(
+        g, "request_id", uuid.uuid4().hex
+    )
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    response.headers.pop("Server", None)
+
     # Also add CORS headers to error responses so the browser can
     # display the real backend error instead of hiding it as CORS.
     origin = request.headers.get("Origin")
